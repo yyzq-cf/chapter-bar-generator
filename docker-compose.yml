@@ -1,0 +1,7 @@
+services:
+  chapter-bar-generator:
+    image: ywsj/chapter-bar-generator:latest
+    container_name: chapter-bar-generator
+    ports:
+      - "8096:80"
+    restart: always

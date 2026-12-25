@@ -23,6 +23,21 @@
 2. 填章节和总时长，选尺寸、位置和配色
 3. 预览确认后导出进度条视频，拖进剪映贴底边（或顶边）、与原视频对齐
 
+## Docker 部署
+
+整个工具就是纯静态单文件，镜像用轻量 `nginx:alpine`，**离线可用、无需任何配置，打开即用**。
+
+```bash
+docker compose up -d
+# 或
+docker run -d --name chapter-bar-generator \
+  -p 8096:80 \
+  --restart always \
+  ywsj/chapter-bar-generator:latest
+```
+
+部署后访问 `http://你的IP:8096` 即可使用。所有处理都在浏览器本地完成，不上传任何数据。
+
 ## 浏览器要求
 
 快速导出需要支持 WebCodecs 的浏览器（Chrome / Edge 最新版）。Safari / Firefox 会回退到实时录制模式（耗时等于视频时长）。
