@@ -1,0 +1,1745 @@
+<!doctype html>
+<!--
+  视频章节条生成器 / Video Chapter Bar Generator
+  单文件、零外部依赖：把这一个 HTML 文件发到任何地方（GitHub Pages、本地双击打开）都能用。
+  功能：按章节时长比例生成底部章节条，支持实时进度填充预览、
+        每章 PNG / ZIP 打包导出、以及带实时进度的章节条视频（WebCodecs 离线快速编码 + 自写 MP4 封装，
+        不支持 WebCodecs 的浏览器回退到 MediaRecorder 实时录制）。
+        章节时间可填纯秒数（76）、分:秒（01:16）或时:分:秒（1:02:03），自动识别。
+  代码结构：状态 S -> 绘制 drawBar()（预览与导出共用，保证所见即所得）-> 各导出器。
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="light dark" />
+<link rel="icon" href="data:," />
+<title>视频章节条生成器</title>
+<style>
+  :root{
+    --bg:#e9efed; --card:#ffffff; --card2:#f4f7f6; --ink:#14201d; --sub:#5b6b67;
+    --line:#d7e0dc; --accent:#0d9488; --accent-ink:#ffffff; --danger:#c0392b;
+    --warn-bg:#fff6e0; --warn-ink:#7a5a00; --err-bg:#fdecea; --err-ink:#8c2b20;
+    --radius:14px;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#0a100f; --card:#141d1b; --card2:#1a2523; --ink:#e8f0ee; --sub:#93a49f;
+      --line:#26332f; --accent:#14b8a6; --warn-bg:#2e270f; --warn-ink:#f2cf6b;
+      --err-bg:#331714; --err-ink:#ff9d8f;
+    }
+  }
+  *{box-sizing:border-box}
+  html{-webkit-text-size-adjust:100%}
+  body{
+    margin:0; background:var(--bg); color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC",sans-serif;
+    padding-bottom:max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px));
+  }
+  main{max-width:1180px;margin:0 auto;padding:18px 16px 48px}
+  h2{font-size:16px;margin:0 0 4px}
+  .hint{color:var(--sub);font-size:13px;line-height:1.55;margin:0}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:16px;margin-bottom:16px}
+  .grid{display:grid;grid-template-columns:1.12fr .88fr;gap:16px;align-items:start}
+  @media (max-width:900px){.grid{grid-template-columns:1fr}}
+  button,input,select,textarea{font:inherit;color:inherit}
+  button{
+    min-height:40px;padding:8px 14px;border-radius:10px;border:1px solid var(--line);
+    background:var(--card2);cursor:pointer;font-size:14px;
+  }
+  button:hover{border-color:var(--accent)}
+  button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);font-weight:600}
+  button.danger{color:var(--danger)}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+  input[type=text],input[type=number],select,textarea{
+    min-height:40px;padding:8px 10px;border-radius:10px;border:1px solid var(--line);background:var(--card);
+  }
+  textarea{width:100%;min-height:96px;resize:vertical;line-height:1.6}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+  .rowflex{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+  .spacer{flex:1}
+
+  /* ---------- 预览 ---------- */
+  .preview-head{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+  .preview-head .now{font-weight:700}
+  .preview-head .clock{color:var(--sub);font-size:14px}
+  /* 模拟录屏画面：底部一排 Dock 图标，章节条盖在上面，条高不够时图标会露出来 */
+  .frame{
+    position:relative;margin:0 auto 8px;border-radius:10px;overflow:hidden;
+    background:
+      linear-gradient(180deg,rgba(255,255,255,.14),rgba(255,255,255,0) 34%),
+      linear-gradient(135deg,#3b4a63,#1d2735 55%,#10161f);
+    border:1px solid var(--line);
+  }
+  .frame .win{position:absolute;background:rgba(240,244,248,.92);border-radius:8px}
+  .frame .win.a{left:7%;top:10%;width:52%;height:62%}
+  .frame .win.b{right:6%;top:14%;width:26%;height:48%;background:rgba(226,233,240,.85)}
+  .frame .win::before{content:"";display:block;height:9%;min-height:8px;border-radius:8px 8px 0 0;background:rgba(160,175,190,.55)}
+  .dock{
+    position:absolute;left:0;right:0;bottom:0;display:flex;justify-content:center;align-items:flex-end;
+    gap:1.1%;padding:0 2%;z-index:1;
+  }
+  .dock i{flex:0 0 auto;width:3.05%;aspect-ratio:1;border-radius:22%;display:block}
+  .frame canvas{position:absolute;left:0;bottom:0;width:100%;z-index:2;display:block}
+  .frame canvas.top{bottom:auto;top:0}
+  .seg button{min-height:38px;padding:6px 18px}
+  .seg button.on{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);font-weight:600}
+  .barwrap{border-radius:8px;overflow:hidden;border:1px solid var(--line);background:#0c2422}
+  .barwrap canvas{display:block;width:100%;cursor:pointer}
+  .transport{display:flex;gap:10px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  .transport input[type=range]{flex:1;min-width:140px;min-height:40px;accent-color:var(--accent)}
+  .transport select{min-height:40px}
+  .chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+  .chips button{min-height:36px;padding:6px 12px;border-radius:999px;font-size:13px}
+  .chips button.on{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);font-weight:600}
+  .chips button.done{color:var(--sub)}
+
+  /* ---------- 章节列表 ---------- */
+  .chap-head,.chap-row{
+    display:grid;grid-template-columns:30px 118px 1fr 86px 40px;gap:8px;align-items:center;
+  }
+  .chap-head{color:var(--sub);font-size:12px;padding:10px 2px 6px}
+  .chap-row{padding:5px 0;border-top:1px dashed var(--line)}
+  .chap-row .idx{color:var(--sub);text-align:center;font-size:13px}
+  .chap-row .dur{color:var(--sub);font-size:13px;text-align:right}
+  .chap-row input{width:100%}
+  .chap-row input.bad{border-color:var(--danger)}
+  .chap-row .del{min-height:40px;padding:0;font-size:17px;line-height:1}
+  @media (max-width:560px){
+    .chap-head,.chap-row{grid-template-columns:24px 104px 1fr 40px}
+    .chap-head .durh,.chap-row .dur{display:none}
+  }
+  .msg{display:none;border-radius:10px;padding:10px 12px;font-size:13px;line-height:1.6;margin-top:12px;white-space:pre-line}
+  .msg.warn{display:block;background:var(--warn-bg);color:var(--warn-ink)}
+  .msg.err{display:block;background:var(--err-bg);color:var(--err-ink)}
+
+  /* ---------- 设置 ---------- */
+  .field{display:grid;grid-template-columns:104px 1fr;gap:10px;align-items:center;margin-top:12px}
+  .field label{font-size:14px;color:var(--sub)}
+  .field .ctl{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .field input[type=number]{width:104px}
+  .field input[type=range]{flex:1;min-width:110px;min-height:40px;accent-color:var(--accent)}
+  .field input[type=color]{width:52px;height:40px;padding:3px;border:1px solid var(--line);border-radius:10px;background:var(--card);cursor:pointer}
+  .field input.hex{width:104px;text-transform:uppercase}
+  .field .unit{color:var(--sub);font-size:13px}
+  .presets{margin-top:6px}
+  .preset-group{margin-top:12px}
+  .preset-group h3{font-size:13px;color:var(--sub);margin:0 0 8px;font-weight:600}
+  .preset-row{display:flex;gap:8px;flex-wrap:wrap}
+  .presets button{min-height:38px;font-size:13px;padding:6px 11px}
+  .presets button.on{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);font-weight:600}
+  .bar-suggest{display:none;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px}
+  .bar-suggest.show{display:flex}
+  .bar-suggest button{min-height:36px;font-size:13px;padding:6px 12px}
+  .themes{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+  .themes button{display:flex;align-items:center;gap:8px;min-height:40px;font-size:13px;padding:6px 12px 6px 8px}
+  .themes button.on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent);font-weight:600}
+  .themes .sw{display:flex}
+  .themes .sw i{width:16px;height:16px;border-radius:50%;border:1px solid var(--line);display:block;margin-left:-5px}
+  .themes .sw i:first-child{margin-left:0}
+  .color-note{color:var(--sub);font-size:12px}
+  .check{display:flex;gap:8px;align-items:center;min-height:40px;cursor:pointer;font-size:14px}
+  .check input{width:20px;height:20px;accent-color:var(--accent)}
+
+  /* ---------- 导出 ---------- */
+  .export-block{border-top:1px dashed var(--line);padding-top:14px;margin-top:14px}
+  .export-block:first-of-type{border-top:0;padding-top:0;margin-top:6px}
+  .export-block h3{font-size:14px;margin:0 0 6px}
+  .progress{display:none;height:10px;border-radius:99px;background:var(--card2);border:1px solid var(--line);overflow:hidden;margin-top:12px}
+  .progress i{display:block;height:100%;width:0;background:var(--accent);transition:width .25s linear}
+  .rec-status{font-size:13px;color:var(--sub);margin-top:8px;line-height:1.6}
+  .rec-result{display:none;margin-top:12px}
+  .rec-result video{width:100%;display:block;border-radius:8px;background:#000;border:1px solid var(--line)}
+  .png-list{display:grid;gap:6px;margin-top:10px}
+  .png-list button{display:flex;justify-content:space-between;gap:10px;text-align:left;font-size:13px;min-height:40px}
+  .png-list button span:last-child{color:var(--sub);white-space:nowrap}
+  .foot{color:var(--sub);font-size:13px;line-height:1.7;margin-top:4px}
+</style>
+</head>
+<body>
+<main>
+
+  <!-- ================= 预览 ================= -->
+  <section class="card" aria-label="实时预览">
+    <div class="preview-head">
+      <h2>实时预览</h2>
+      <span class="now" id="nowLabel">—</span>
+      <span class="clock mono" id="clockLabel">00:00 / 00:00</span>
+      <span class="spacer"></span>
+      <span class="hint">上图是按所选位置贴到画面上的样子，下图可点击跳转</span>
+    </div>
+    <div class="frame" id="frame">
+      <div class="win a"></div><div class="win b"></div>
+      <div class="dock" id="dock" aria-hidden="true"></div>
+      <canvas id="frameCanvas"></canvas>
+    </div>
+    <div class="barwrap"><canvas id="previewCanvas" title="点击任意位置跳转"></canvas></div>
+    <div class="transport">
+      <button id="prevBtn" type="button" aria-label="上一章">⏮</button>
+      <button id="playBtn" type="button" class="primary">▶ 播放预览</button>
+      <button id="nextBtn" type="button" aria-label="下一章">⏭</button>
+      <input type="range" id="scrub" min="0" max="950" step="0.1" value="0" aria-label="预览进度" />
+      <label class="hint" for="speedSel">速度</label>
+      <select id="speedSel" aria-label="预览播放速度">
+        <option value="1">1×</option><option value="4">4×</option>
+        <option value="16">16×</option><option value="60">60×</option>
+      </select>
+    </div>
+    <div class="chips" id="chips" aria-label="章节快捷跳转"></div>
+  </section>
+
+  <div class="grid">
+    <div>
+      <!-- ================= 章节 ================= -->
+      <section class="card" aria-label="章节列表">
+        <h2>章节</h2>
+        <p class="hint">每行填开始时间和章节名，段宽按各章时长比例分配。时间三种写法都行：纯秒数（如 76、76.5）、分:秒（01:16）、时:分:秒（1:02:03），填完自动统一显示。改完时间会自动按时间排序。</p>
+        <div class="field" style="grid-template-columns:104px 1fr">
+          <label for="totalInput">视频总时长</label>
+          <div class="ctl">
+            <input type="text" id="totalInput" class="mono" value="15:50" placeholder="950 / 15:50" title="可填纯秒数 950、分:秒 15:50 或时:分:秒 0:15:50" style="width:118px" />
+            <span class="unit">秒 / 分:秒 / 时:分:秒，最后一章到这里结束</span>
+          </div>
+        </div>
+        <div class="chap-head"><span></span><span>开始时间</span><span>章节名</span><span class="durh" style="text-align:right">本章时长</span><span></span></div>
+        <div id="chapterRows"></div>
+        <div class="rowflex" style="margin-top:12px">
+          <button id="addBtn" type="button">＋ 添加章节</button>
+          <button id="sortBtn" type="button">按时间排序</button>
+          <span class="spacer"></span>
+          <button id="copyYtBtn" type="button">复制 YouTube 章节文本</button>
+        </div>
+        <div class="msg" id="msg" role="status"></div>
+      </section>
+
+      <!-- ================= 批量导入 ================= -->
+      <section class="card" aria-label="批量导入">
+        <h2>批量导入</h2>
+        <p class="hint">粘贴多行，一行一章。时间可写纯秒数、分:秒或时:分:秒，放在章节名前后都行，如「76 额度互联」「额度互联 01:16」「1:02:03 标题」。</p>
+        <textarea id="importText" class="mono" style="margin-top:10px" placeholder="0 开场&#10;76 额度互联&#10;03:11 设置连接器&#10;1:02:03 超长视频章节"></textarea>
+        <div class="rowflex" style="margin-top:10px">
+          <button id="importReplaceBtn" type="button" class="primary">导入并替换</button>
+          <button id="importAppendBtn" type="button">追加到现有</button>
+          <span class="hint" id="importHint"></span>
+        </div>
+      </section>
+    </div>
+
+    <div>
+      <!-- ================= 设置 ================= -->
+      <section class="card" aria-label="尺寸与样式">
+        <h2>尺寸与样式</h2>
+        <p class="hint">点预设填好画布宽高（章节条宽度＝画布宽），之后仍可手动改。条高没手动调过时会按比例自动给出；手动调过则保留你的值，只给建议。</p>
+        <div class="presets" id="presets"></div>
+        <div class="bar-suggest" id="barSuggest">
+          <span class="hint" id="barSuggestText"></span>
+          <button type="button" id="applyBarHeightBtn"></button>
+        </div>
+        <div class="field"><label for="widthInput">画布宽度</label>
+          <div class="ctl"><input type="number" id="widthInput" min="320" max="7680" step="2" /><span class="unit">px（与视频同宽）</span></div></div>
+        <div class="field"><label for="videoHeightInput">画面高度</label>
+          <div class="ctl"><input type="number" id="videoHeightInput" min="240" max="7680" step="2" /><span class="unit">px（全画幅导出用）</span></div></div>
+        <div class="field"><label for="barHeightInput">章节条高度</label>
+          <div class="ctl">
+            <input type="range" id="barHeightRange" min="24" max="240" step="1" aria-label="章节条高度滑杆" />
+            <input type="number" id="barHeightInput" min="20" max="400" step="1" style="width:84px" /><span class="unit">px</span>
+          </div></div>
+        <div class="field"><label>位置</label>
+          <div class="ctl seg" role="group" aria-label="章节条位置">
+            <button type="button" id="posBottomBtn">底部</button>
+            <button type="button" id="posTopBtn">顶部</button>
+            <span class="unit">预览与全画幅 PNG 按此贴边</span>
+          </div></div>
+        <p class="hint" style="margin-top:16px">章节条配色：一键套用主题，或逐项自定义。点色块取色，也可直接填 hex（如 #0D9488），两者双向同步。</p>
+        <div class="themes" id="themes" aria-label="一键主题预设"></div>
+        <div class="field"><label for="baseColor">条底色</label>
+          <div class="ctl"><input type="color" id="baseColor" aria-label="条底色取色器" /><input type="text" id="baseHex" class="hex mono" maxlength="7" aria-label="条底色 hex" /><span class="color-note">未播部分的背景</span></div></div>
+        <div class="field"><label for="hlColor">主题色</label>
+          <div class="ctl"><input type="color" id="hlColor" aria-label="主题色取色器" /><input type="text" id="hlHex" class="hex mono" maxlength="7" aria-label="主题色 hex" /><span class="color-note">当前章亮线、已走过章节的填充基调</span></div></div>
+        <div class="field"><label for="fillColor">进度填充色</label>
+          <div class="ctl"><input type="color" id="fillColor" aria-label="进度填充色取色器" /><input type="text" id="fillHex" class="hex mono" maxlength="7" aria-label="进度填充色 hex" /><span class="color-note">当前章已播部分从左到右填满的颜色</span></div></div>
+        <div class="field"><label for="fontCurColor">当前章字体色</label>
+          <div class="ctl"><input type="color" id="fontCurColor" aria-label="当前章字体色取色器" /><input type="text" id="fontCurHex" class="hex mono" maxlength="7" aria-label="当前章字体色 hex" /></div></div>
+        <div class="field"><label for="fontDoneColor">已走过字体色</label>
+          <div class="ctl"><input type="color" id="fontDoneColor" aria-label="已走过章节字体色取色器" /><input type="text" id="fontDoneHex" class="hex mono" maxlength="7" aria-label="已走过章节字体色 hex" /></div></div>
+        <div class="field"><label for="fontTodoColor">未到字体色</label>
+          <div class="ctl"><input type="color" id="fontTodoColor" aria-label="未到章节字体色取色器" /><input type="text" id="fontTodoHex" class="hex mono" maxlength="7" aria-label="未到章节字体色 hex" /></div></div>
+        <div class="field"><label for="fontSizeInput">字号</label>
+          <div class="ctl">
+            <label class="check"><input type="checkbox" id="fontAuto" /> 自动适配条高</label>
+            <input type="number" id="fontSizeInput" min="10" max="200" step="1" style="width:84px" /><span class="unit">px</span>
+          </div></div>
+      </section>
+
+      <!-- ================= 导出 ================= -->
+      <section class="card" aria-label="导出">
+        <h2>导出</h2>
+
+        <div class="export-block">
+          <h3>① 进度条视频 · 快速导出（推荐）</h3>
+          <p class="hint" id="recHint">生成一条与视频等长的章节条视频：当前章从左到右逐渐填满。快速离线编码，不用实时等待；拖进剪映贴底边、与原视频对齐即可，不用逐章拖图。</p>
+          <div class="field"><label for="fpsSel">帧率</label>
+            <div class="ctl">
+              <select id="fpsSel">
+                <option value="5">5 fps（文件最小）</option>
+                <option value="10" selected>10 fps（推荐）</option>
+                <option value="15">15 fps</option>
+                <option value="24">24 fps</option>
+                <option value="30">30 fps</option>
+                <option value="60">60 fps</option>
+              </select>
+              <select id="qualitySel" aria-label="画质">
+                <option value="500">画质 低</option>
+                <option value="1200" selected>画质 中（推荐）</option>
+                <option value="3000">画质 高</option>
+              </select>
+            </div></div>
+          <p class="hint" style="margin-top:8px" id="recEstimate"></p>
+          <p class="hint" style="margin-top:4px" id="recNote">正在检测浏览器是否支持快速导出…</p>
+          <div class="rowflex" style="margin-top:10px">
+            <button id="recBtn" type="button" class="primary">● 快速导出全长视频</button>
+            <button id="recTestBtn" type="button">导出 3 秒测试</button>
+            <button id="recCancelBtn" type="button" class="danger" disabled>取消</button>
+          </div>
+          <div class="progress" id="recProgress"><i id="recProgressBar"></i></div>
+          <div class="rec-status" id="recStatus"></div>
+          <div class="rec-result" id="recResult">
+            <video id="recVideo" controls playsinline></video>
+            <div class="rowflex" style="margin-top:10px">
+              <a id="recDownload" href="#" download><button type="button" class="primary">下载视频文件</button></a>
+              <span class="hint" id="recFileInfo"></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="export-block">
+          <h3>② 每章一张 PNG</h3>
+          <p class="hint">纯章节条图（宽 × 条高、不透明），每章一张，拖进剪映按所选位置贴边并拉长到本章时长。</p>
+          <label class="check"><input type="checkbox" id="fullFrameCheck" /> 全画幅透明版（宽 × 画面高，<span id="fullFramePosLabel">条贴底部</span>，导入即对齐）</label>
+          <div class="rowflex" style="margin-top:6px">
+            <button id="zipBtn" type="button" class="primary">打包 ZIP 全部下载</button>
+            <button id="txtBtn" type="button">下载 chapters.txt 清单</button>
+          </div>
+          <div class="png-list" id="pngList"></div>
+        </div>
+
+        <div class="export-block">
+          <h3>③ 独立 HTML（开源用）</h3>
+          <p class="hint">本工具是单个 HTML 文件、零外部依赖。下载后可直接发布到 GitHub / GitHub Pages，当前章节和设置会一并带上。</p>
+          <div class="rowflex" style="margin-top:10px">
+            <button id="htmlBtn" type="button">下载独立 HTML</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <p class="foot">用法：填好章节和总时长 → 选好尺寸、位置（底部/顶部），看预览里条是否盖住 Dock 图标（不够就加大条高）→ 导出进度条视频（快速导出，几十秒出片）或 PNG → 拖进剪映按所选位置贴到画面顶边或最底边。章节文本可复制到 YouTube 简介自动生成章节。</p>
+</main>
+
+<script>
+'use strict';
+/* ================================================================
+   视频章节条生成器 —— 单文件零依赖实现
+   结构：1 状态与预设  2 工具函数  3 核心绘制 drawBar
+         4 预览/播放   5 章节编辑 6 设置   7 导出(PNG/ZIP/视频/HTML)
+   ================================================================ */
+
+/* ---------- 1. 状态与预设 ---------- */
+var PRESET = {
+  chapters: [
+    { name: '开场',       start: 0   },   /* 00:00 */
+    { name: '额度互联',   start: 76  },   /* 01:16 */
+    { name: '设置连接器', start: 191 },   /* 03:11 */
+    { name: '核心能力',   start: 317 },   /* 05:17 */
+    { name: '操作电脑',   start: 424 },   /* 07:04 */
+    { name: '五大场景',   start: 592 },   /* 09:52 */
+    { name: 'Skills技能', start: 776 },   /* 12:56 */
+    { name: '网页作品',   start: 876 }    /* 14:36 */
+  ],
+  total: 950,            /* 总时长 15:50（秒） */
+  width: 2642,           /* 13 寸 Mac 录屏宽 */
+  videoHeight: 1654,     /* 13 寸 Mac 录屏高 */
+  barHeight: 87,         /* 刚好盖住 Dock 图标 */
+  position: 'bottom',    /* 章节条位置：'bottom' 底部（默认）/ 'top' 顶部 */
+  base: '#0c2422',       /* 条底色：深青绿 */
+  hl: '#0d9488',         /* 主题色：当前章底部亮线 + 已走过章节填充基调 */
+  fill: '#0d9488',       /* 进度填充色：当前章已播部分（可与主题色分开调） */
+  fontCur: '#ffffff',    /* 当前章字体色 */
+  fontDone: '#e6f4f1',   /* 已走过章节字体色 */
+  fontTodo: '#93a8a4',   /* 未到章节字体色 */
+  fontAuto: true,
+  fontSize: 36
+};
+/* 一键主题预设：整套配色一起套用，之后仍可逐项微调 */
+var THEMES = [
+  { label: '深青绿',   base: '#0c2422', hl: '#0d9488', fill: '#0d9488', fontCur: '#ffffff', fontDone: '#e6f4f1', fontTodo: '#93a8a4' },
+  { label: '深蓝',     base: '#0b1e3a', hl: '#2f7bff', fill: '#2f7bff', fontCur: '#ffffff', fontDone: '#dbeafe', fontTodo: '#8fb0d8' },
+  { label: '紫色',     base: '#221236', hl: '#8b5cf6', fill: '#8b5cf6', fontCur: '#ffffff', fontDone: '#ede9fe', fontTodo: '#b3a1d6' },
+  { label: '橙色',     base: '#241105', hl: '#f97316', fill: '#f97316', fontCur: '#ffffff', fontDone: '#ffedd5', fontTodo: '#c9a37e' },
+  { label: '酒红',     base: '#2a0e14', hl: '#e11d48', fill: '#e11d48', fontCur: '#ffffff', fontDone: '#ffe4e6', fontTodo: '#c48b96' },
+  { label: '黑白极简', base: '#111111', hl: '#f5f5f5', fill: '#ffffff', fontCur: '#111111', fontDone: '#e5e5e5', fontTodo: '#8a8a8a' }
+];
+var COLOR_KEYS = ['base', 'hl', 'fill', 'fontCur', 'fontDone', 'fontTodo'];
+function validHex(v) { return typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v); }
+
+/* 若文件里嵌了状态（由「下载独立 HTML」写入），优先用它；
+   旧版导出的文件没有新配色字段时，用预设补齐（进度填充色默认跟主题色走） */
+var S = (function () {
+  var el = document.getElementById('embedded-state');
+  if (el) {
+    try {
+      var parsed = JSON.parse(el.textContent);
+      if (parsed && Array.isArray(parsed.chapters) && parsed.chapters.length) {
+        var merged = JSON.parse(JSON.stringify(PRESET));
+        Object.keys(parsed).forEach(function (k) { merged[k] = parsed[k]; });
+        COLOR_KEYS.forEach(function (k) {
+          if (!validHex(merged[k])) merged[k] = (k === 'fill' && validHex(merged.hl)) ? merged.hl : PRESET[k];
+          merged[k] = merged[k].toLowerCase();
+        });
+        if (merged.position !== 'top' && merged.position !== 'bottom') merged.position = 'bottom';
+        return merged;
+      }
+    } catch (e) { /* 嵌状态损坏则回退到预设 */ }
+  }
+  return JSON.parse(JSON.stringify(PRESET));
+})();
+
+var currentTime = 0;     /* 预览播放头（秒） */
+var playing = false;
+var lastTick = 0;
+
+/* 常见电脑尺寸预设：barHeight 为按比例给的建议条高（约占画面高 4%，Mac 录屏按盖住 Dock 取） */
+var RES_PRESETS = [
+  /* Mac 录屏（Retina 实际像素） */
+  { group: 'Mac 录屏', label: 'MacBook Air/Pro 13″ 2642×1654', width: 2642, videoHeight: 1654, barHeight: 87 },
+  { group: 'Mac 录屏', label: 'MacBook Pro 14″ 3024×1964',     width: 3024, videoHeight: 1964, barHeight: 96 },
+  { group: 'Mac 录屏', label: 'MacBook Pro 15″ Retina 2880×1800', width: 2880, videoHeight: 1800, barHeight: 88 },
+  { group: 'Mac 录屏', label: 'MacBook Pro 16″ 3456×2234',     width: 3456, videoHeight: 2234, barHeight: 110 },
+  /* 常见显示器 / 笔记本 */
+  { group: '常见显示器 / 笔记本', label: '1080p 1920×1080',      width: 1920, videoHeight: 1080, barHeight: 44 },
+  { group: '常见显示器 / 笔记本', label: '2K 2560×1440',         width: 2560, videoHeight: 1440, barHeight: 56 },
+  { group: '常见显示器 / 笔记本', label: '4K 3840×2160',         width: 3840, videoHeight: 2160, barHeight: 84 },
+  { group: '常见显示器 / 笔记本', label: '720p 1280×720',        width: 1280, videoHeight: 720,  barHeight: 36 },
+  { group: '常见显示器 / 笔记本', label: '老笔记本 1366×768',     width: 1366, videoHeight: 768,  barHeight: 38 },
+  { group: '常见显示器 / 笔记本', label: '1440×900',             width: 1440, videoHeight: 900,  barHeight: 44 },
+  { group: '常见显示器 / 笔记本', label: '1680×1050',            width: 1680, videoHeight: 1050, barHeight: 50 },
+  { group: '常见显示器 / 笔记本', label: '16:10 2560×1600',      width: 2560, videoHeight: 1600, barHeight: 64 },
+  { group: '常见显示器 / 笔记本', label: '带鱼屏 3440×1440',      width: 3440, videoHeight: 1440, barHeight: 56 },
+  /* 竖屏 */
+  { group: '竖屏', label: '竖屏 1080×1920', width: 1080, videoHeight: 1920, barHeight: 64 }
+];
+/* 条高是否被用户手动调过：调过则切换预设时不覆盖，只给「按比例」建议。
+   初始值：当前宽高正好是某预设、但条高与该预设建议不同，视为手动调过。 */
+var barHeightCustom = (function () {
+  var match = RES_PRESETS.filter(function (p) {
+    return p.width === S.width && p.videoHeight === S.videoHeight;
+  })[0];
+  return !!match && match.barHeight !== S.barHeight;
+})();
+
+/* ---------- 2. 工具函数 ---------- */
+function $(id) { return document.getElementById(id); }
+function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
+function pad2(n) { return (n < 10 ? '0' : '') + n; }
+
+/* 时间输入三种写法自动识别 -> 秒；解析失败返回 NaN
+     纯秒数   "76" / "76.5"（也可带单位 "76秒" / "76s"）
+     分:秒    "01:16" / "1:16" / "01:16.5"（分钟可超过 59，如 "90:00"）
+     时:分:秒 "1:02:03"
+   中文全角冒号和冒号两侧的空格也认；分:秒里的秒、时:分:秒里的分和秒须小于 60。 */
+function parseTime(str) {
+  if (typeof str === 'number') return str;
+  str = String(str == null ? '' : str).trim().replace(/：/g, ':');
+  if (!str) return NaN;
+  var pure = /^(\d+(?:\.\d+)?)\s*(?:秒|s)?$/i.exec(str);
+  if (pure) return parseFloat(pure[1]);
+  var parts = str.split(':');
+  if (parts.length < 2 || parts.length > 3) return NaN;
+  var sec = 0;
+  for (var i = 0; i < parts.length; i++) {
+    var part = parts[i].trim();
+    var isLast = i === parts.length - 1;
+    /* 只有最后一段（秒）可带小数，其余须为整数 */
+    if (!(isLast ? /^\d+(?:\.\d+)?$/ : /^\d+$/).test(part)) return NaN;
+    var v = parseFloat(part);
+    if (i > 0 && v >= 60) return NaN;
+    sec = sec * 60 + v;
+  }
+  return sec;
+}
+/* 秒 -> 统一显示：1 小时内 "mm:ss"，超过 1 小时 "h:mm:ss"。
+   precise=true 时保留小数秒（如 76.5 -> "01:16.5"），用于输入框和清单；
+   默认取整到秒，用于播放时钟等实时显示。 */
+function fmtTime(sec, precise) {
+  if (!isFinite(sec)) return '--:--';
+  sec = Math.max(0, sec);
+  var whole, frac = '';
+  if (precise) {
+    var totalMs = Math.round(sec * 1000);
+    whole = Math.floor(totalMs / 1000);
+    var ms = totalMs % 1000;
+    if (ms) frac = '.' + ('00' + ms).slice(-3).replace(/0+$/, '');
+  } else {
+    whole = Math.round(sec);
+  }
+  var h = Math.floor(whole / 3600), m = Math.floor((whole % 3600) / 60), s = whole % 60;
+  return (h > 0 ? h + ':' + pad2(m) + ':' + pad2(s) : pad2(m) + ':' + pad2(s)) + frac;
+}
+function hexToRgb(hex) {
+  var m = /^#?([0-9a-f]{6})$/i.exec(String(hex).trim());
+  if (!m) return { r: 12, g: 36, b: 34 };
+  var n = parseInt(m[1], 16);
+  return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+}
+function mixColor(a, b, t) { /* a,b 为 hex，t=0..1 */
+  var A = hexToRgb(a), B = hexToRgb(b);
+  return 'rgb(' + Math.round(A.r + (B.r - A.r) * t) + ',' +
+                  Math.round(A.g + (B.g - A.g) * t) + ',' +
+                  Math.round(A.b + (B.b - A.b) * t) + ')';
+}
+/* 亮色配色（如黑白极简的白色填充）下，亮边/亮线改往黑色混才看得见 */
+function contrastPole(hex) {
+  var c = hexToRgb(hex);
+  var lum = (0.299 * c.r + 0.587 * c.g + 0.114 * c.b) / 255;
+  return lum > 0.62 ? '#000000' : '#ffffff';
+}
+function rgbaOf(hex, alpha) {
+  var c = hexToRgb(hex);
+  return 'rgba(' + c.r + ',' + c.g + ',' + c.b + ',' + alpha + ')';
+}
+function sanitizeFilename(name) {
+  return String(name || '章节').replace(/[\\/:*?"<>|\s]+/g, '-').replace(/^-+|-+$/g, '') || '章节';
+}
+function downloadBlob(blob, filename) {
+  var url = URL.createObjectURL(blob);
+  var a = document.createElement('a');
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+}
+
+/* 章节按开始时间排序，并算出每章结束时间（下一章开始 / 总时长） */
+function segments() {
+  var list = S.chapters
+    .filter(function (c) { return isFinite(c.start); })
+    .slice()
+    .sort(function (a, b) { return a.start - b.start; });
+  return list.map(function (c, i) {
+    return {
+      name: (c.name || '').trim() || ('章节' + (i + 1)),
+      start: c.start,
+      end: i + 1 < list.length ? list[i + 1].start : S.total,
+      index: i
+    };
+  });
+}
+function currentSegmentIndex(segs, t) {
+  var idx = 0;
+  for (var i = 0; i < segs.length; i++) if (t >= segs[i].start) idx = i;
+  return idx;
+}
+function effectiveFontSize() {
+  return S.fontAuto ? Math.max(12, Math.round(S.barHeight * 0.42)) : S.fontSize;
+}
+
+/* ---------- 3. 核心绘制：预览 / PNG / 视频共用，保证一致 ----------
+   t 为当前时刻（秒），配色全部取自 S（条底色/主题色/进度填充色/三档字体色）：
+     走过的章  —— 整段填充（底色与主题色混合）+ 已走过字体色
+     当前章    —— 已播部分进度填充色、未播部分底色（实时进度）+ 当前章字体色加粗 + 主题色底部亮线
+     未到的章  —— 底色 + 未到字体色
+   每章 PNG 导出时传入 t = 本章结束前一瞬，当前章即为整段高亮。 */
+var FONT_STACK = '-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC",sans-serif';
+function drawBar(ctx, W, H, t) {
+  var segs = segments();
+  var total = Math.max(1, S.total);
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = S.base;
+  ctx.fillRect(0, 0, W, H);
+  if (!segs.length) return;
+  var cur = currentSegmentIndex(segs, t);
+  var curSeg = segs[cur];
+  var curFrac = curSeg.end > curSeg.start ? clamp((t - curSeg.start) / (curSeg.end - curSeg.start), 0, 1) : 1;
+  var passedFill = mixColor(S.base, S.hl, 0.45);
+  var lineH = Math.max(3, Math.round(H * 0.07));
+  var fontSize = effectiveFontSize() * (H / S.barHeight); /* 导出高度不同时等比缩放字号 */
+
+  segs.forEach(function (seg, i) {
+    var x0 = Math.round(seg.start / total * W);
+    var x1 = i === segs.length - 1 ? W : Math.round(seg.end / total * W);
+    var w = Math.max(0, x1 - x0);
+
+    /* 填充 */
+    if (i < cur) {
+      ctx.fillStyle = passedFill;
+      ctx.fillRect(x0, 0, w, H);
+    } else if (i === cur) {
+      var frac = curFrac;
+      ctx.fillStyle = S.fill;
+      ctx.fillRect(x0, 0, Math.round(w * frac), H);
+      /* 进度前沿的亮边，让填充推进看得见 */
+      if (frac > 0 && frac < 1) {
+        ctx.fillStyle = mixColor(S.fill, contrastPole(S.fill), 0.55);
+        ctx.fillRect(x0 + Math.round(w * frac) - 1, 0, 3, H);
+      }
+      /* 当前章亮线（主题色）：贴画面边缘一侧，底部位置在条底、顶部位置在条顶 */
+      ctx.fillStyle = mixColor(S.hl, contrastPole(S.hl), 0.45);
+      ctx.fillRect(x0, S.position === 'top' ? 0 : H - lineH, w, lineH);
+    }
+
+    /* 分隔线：借未到字体色，浅底色下也看得见 */
+    if (i > 0) {
+      ctx.fillStyle = rgbaOf(S.fontTodo, 0.4);
+      ctx.fillRect(x0 - 1, 0, 2, H);
+    }
+
+    /* 章节名：太宽先缩字号，再截断加省略号 */
+    var label = seg.name;
+    var size = fontSize;
+    var weight = i === cur ? '700' : '500';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = weight + ' ' + size + 'px ' + FONT_STACK;
+    var maxW = Math.max(10, w - Math.round(H * 0.36));
+    while (ctx.measureText(label).width > maxW && size > 11) {
+      size -= 2;
+      ctx.font = weight + ' ' + size + 'px ' + FONT_STACK;
+    }
+    if (ctx.measureText(label).width > maxW) {
+      while (label.length > 1 && ctx.measureText(label + '…').width > maxW) label = label.slice(0, -1);
+      label += '…';
+    }
+    if (i === cur && curFrac > 0 && curFrac < 1) {
+      /* 当前章文字分两段上色：已填充部分用当前章字体色，未填充部分用已走过字体色，
+         这样黑白极简这类深浅反差大的配色在填充推进时文字也始终看得见 */
+      var splitX = x0 + Math.round(w * curFrac);
+      ctx.save();
+      ctx.beginPath(); ctx.rect(x0, 0, splitX - x0, H); ctx.clip();
+      ctx.fillStyle = S.fontCur;
+      ctx.fillText(label, x0 + w / 2, H / 2 + 1);
+      ctx.restore();
+      ctx.save();
+      ctx.beginPath(); ctx.rect(splitX, 0, x0 + w - splitX, H); ctx.clip();
+      ctx.fillStyle = S.fontDone;
+      ctx.fillText(label, x0 + w / 2, H / 2 + 1);
+      ctx.restore();
+    } else {
+      ctx.fillStyle = i === cur ? (curFrac >= 1 ? S.fontCur : S.fontDone)
+                                : (i < cur ? S.fontDone : S.fontTodo);
+      ctx.fillText(label, x0 + w / 2, H / 2 + 1);
+    }
+  });
+
+  /* 朝向画面的细分隔线：底部位置在条顶、顶部位置在条底 */
+  ctx.fillStyle = rgbaOf(S.fontTodo, 0.28);
+  var sepH = Math.max(1, Math.round(H * 0.02));
+  ctx.fillRect(0, S.position === 'top' ? H - sepH : 0, W, sepH);
+}
+
+/* ---------- 4. 校验 ---------- */
+function validate() {
+  var errors = [], warnings = [];
+  var segs = segments();
+  if (!S.chapters.length) errors.push('至少要有一章。');
+  if (!isFinite(S.total) || S.total <= 0) errors.push('总时长不对，可填纯秒数（如 950）、分:秒（如 15:50）或时:分:秒（如 0:15:50）。');
+  S.chapters.forEach(function (c, i) {
+    if (!isFinite(c.start)) errors.push('第 ' + (i + 1) + ' 行开始时间不对，可填纯秒数（如 76）、分:秒（如 01:16）或时:分:秒（如 1:02:03）。');
+    else if (c.start < 0) errors.push('第 ' + (i + 1) + ' 行开始时间不能为负。');
+    else if (isFinite(S.total) && c.start >= S.total) errors.push('「' + (c.name || '第' + (i + 1) + '章') + '」开始时间已超过总时长。');
+    if (!(c.name || '').trim()) warnings.push('第 ' + (i + 1) + ' 章没填名字，导出时会用「章节' + (i + 1) + '」。');
+  });
+  for (var i = 1; i < segs.length; i++) {
+    if (segs[i].start === segs[i - 1].start) errors.push('「' + segs[i - 1].name + '」和「' + segs[i].name + '」开始时间相同。');
+  }
+  if (segs.length && segs[0].start !== 0) warnings.push('第一章不是 00:00：条子前面会留一段空白，YouTube 章节也要求从 00:00 开始。');
+  if (!(S.width >= 320 && S.width <= 7680)) errors.push('画布宽度要在 320–7680 之间。');
+  if (!(S.videoHeight >= 240 && S.videoHeight <= 7680)) errors.push('画面高度要在 240–7680 之间。');
+  if (!(S.barHeight >= 20 && S.barHeight <= 400)) errors.push('章节条高度要在 20–400 之间。');
+  return { errors: errors, warnings: warnings };
+}
+function refreshValidation() {
+  var v = validate();
+  var msg = $('msg');
+  if (v.errors.length) { msg.className = 'msg err'; msg.textContent = v.errors.join('\n'); }
+  else if (v.warnings.length) { msg.className = 'msg warn'; msg.textContent = v.warnings.join('\n'); }
+  else { msg.className = 'msg'; msg.textContent = ''; }
+  var bad = v.errors.length > 0;
+  ['zipBtn', 'txtBtn', 'recBtn', 'recTestBtn'].forEach(function (id) { $(id).disabled = bad || recording; });
+  return !bad;
+}
+
+/* ---------- 5. 预览与播放 ---------- */
+function drawPreview() {
+  var W = clamp(Math.round(S.width) || 2642, 320, 7680);
+  var H = clamp(Math.round(S.barHeight) || 87, 20, 400);
+  $('frameCanvas').className = S.position === 'top' ? 'top' : '';
+  [$('previewCanvas'), $('frameCanvas')].forEach(function (cv) {
+    if (cv.width !== W) cv.width = W;
+    if (cv.height !== H) cv.height = H;
+    drawBar(cv.getContext('2d'), W, H, currentTime);
+  });
+  /* 模拟画面按视频宽高比，最高 250px */
+  var ratio = W / clamp(S.videoHeight || 1654, 240, 7680);
+  var frame = $('frame');
+  frame.style.aspectRatio = ratio.toFixed(4);
+  frame.style.width = 'min(100%, ' + Math.round(250 * ratio) + 'px)';
+  frame.style.maxHeight = '250px';
+
+  var segs = segments();
+  var cur = segs.length ? currentSegmentIndex(segs, currentTime) : -1;
+  $('nowLabel').textContent = cur >= 0 ? ('第 ' + (cur + 1) + ' 章 · ' + segs[cur].name) : '—';
+  $('clockLabel').textContent = fmtTime(currentTime) + ' / ' + fmtTime(S.total, true);
+  var scrub = $('scrub');
+  scrub.max = Math.max(1, S.total);
+  if (document.activeElement !== scrub) scrub.value = currentTime;
+  /* 章节 chips 高亮状态 */
+  Array.prototype.forEach.call($('chips').children, function (btn, i) {
+    btn.className = i === cur ? 'on' : (i < cur ? 'done' : '');
+  });
+  updateExportEstimate(); /* 预计帧数随章节/时长变化（带缓存，不重复扫描） */
+}
+function setTime(t) {
+  currentTime = clamp(t, 0, Math.max(0, S.total));
+  drawPreview();
+}
+function tick(now) {
+  if (!playing) return;
+  var dt = (now - lastTick) / 1000;
+  lastTick = now;
+  var speed = parseFloat($('speedSel').value) || 1;
+  var t = currentTime + dt * speed;
+  if (t >= S.total) { setTime(S.total); setPlaying(false); return; }
+  setTime(t);
+  requestAnimationFrame(tick);
+}
+function setPlaying(on) {
+  playing = on;
+  $('playBtn').textContent = on ? '⏸ 暂停' : '▶ 播放预览';
+  if (on) {
+    if (currentTime >= S.total) currentTime = 0;
+    lastTick = performance.now();
+    requestAnimationFrame(tick);
+  }
+}
+$('playBtn').addEventListener('click', function () { setPlaying(!playing); });
+$('scrub').addEventListener('input', function () { setTime(parseFloat(this.value) || 0); });
+$('previewCanvas').addEventListener('click', function (e) {
+  var r = this.getBoundingClientRect();
+  setTime((e.clientX - r.left) / r.width * S.total);
+});
+function jumpChapter(delta) {
+  var segs = segments(); if (!segs.length) return;
+  var cur = currentSegmentIndex(segs, currentTime);
+  /* 上一章：若已在本章播过 2 秒以上，先回到本章开头 */
+  var target = delta < 0 && currentTime - segs[cur].start > 2 ? cur : clamp(cur + delta, 0, segs.length - 1);
+  setTime(segs[target].start);
+}
+$('prevBtn').addEventListener('click', function () { jumpChapter(-1); });
+$('nextBtn').addEventListener('click', function () { jumpChapter(1); });
+
+/* Dock 图标示意（纯装饰，验证条高能否盖住） */
+(function buildDock() {
+  var hues = [210, 0, 45, 120, 265, 190, 330, 25, 160, 220, 55, 285, 200, 350, 95, 240, 15, 175];
+  $('dock').innerHTML = hues.map(function (h) {
+    return '<i style="background:linear-gradient(180deg,hsl(' + h + ',75%,62%),hsl(' + h + ',70%,45%))"></i>';
+  }).join('');
+})();
+
+/* ---------- 6. 章节编辑 ---------- */
+function renderRows() {
+  var box = $('chapterRows');
+  box.innerHTML = '';
+  var segs = segments();
+  S.chapters.forEach(function (c, i) {
+    var row = document.createElement('div');
+    row.className = 'chap-row';
+    var seg = segs.filter(function (s) { return s.start === c.start; })[0];
+    var dur = seg ? fmtTime(Math.max(0, seg.end - seg.start), true) : '—';
+    row.innerHTML =
+      '<span class="idx">' + (i + 1) + '</span>' +
+      '<input type="text" class="mono t" aria-label="开始时间，可填纯秒数、分:秒或时:分:秒" title="可填纯秒数 76、分:秒 01:16 或时:分:秒 1:02:03" value="' +
+        (isFinite(c.start) ? fmtTime(c.start, true) : '') + '" placeholder="76 / 01:16">' +
+      '<input type="text" class="n" aria-label="章节名" placeholder="章节名">' +
+      '<span class="dur mono">' + dur + '</span>' +
+      '<button type="button" class="del danger" aria-label="删除这一章">×</button>';
+    var tIn = row.querySelector('.t'), nIn = row.querySelector('.n');
+    nIn.value = c.name || '';
+    tIn.addEventListener('input', function () {
+      c.start = parseTime(this.value);
+      this.classList.toggle('bad', !isFinite(c.start));
+      drawPreview(); refreshValidation();
+    });
+    tIn.addEventListener('change', function () { sortChapters(); renderAll(); });
+    nIn.addEventListener('input', function () { c.name = this.value; drawPreview(); });
+    nIn.addEventListener('change', function () { renderChipsAndPng(); refreshValidation(); });
+    row.querySelector('.del').addEventListener('click', function () {
+      S.chapters.splice(i, 1); renderAll();
+    });
+    box.appendChild(row);
+  });
+}
+function sortChapters() {
+  S.chapters.sort(function (a, b) {
+    return (isFinite(a.start) ? a.start : 1e9) - (isFinite(b.start) ? b.start : 1e9);
+  });
+}
+function renderChipsAndPng() {
+  var segs = segments();
+  var chips = $('chips'); chips.innerHTML = '';
+  segs.forEach(function (seg) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = fmtTime(seg.start, true) + ' ' + seg.name;
+    b.addEventListener('click', function () { setTime(seg.start); });
+    chips.appendChild(b);
+  });
+  var list = $('pngList'); list.innerHTML = '';
+  segs.forEach(function (seg) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    var file = pngFilename(seg);
+    b.innerHTML = '<span></span><span class="mono"></span>';
+    b.children[0].textContent = '⬇ ' + file;
+    b.children[1].textContent = fmtTime(seg.start, true) + '–' + fmtTime(seg.end, true);
+    b.addEventListener('click', function () { exportOnePng(seg); });
+    list.appendChild(b);
+  });
+}
+function renderAll() {
+  renderRows();
+  renderChipsAndPng();
+  drawPreview();
+  refreshValidation();
+  markPreset();
+}
+$('addBtn').addEventListener('click', function () {
+  var segs = segments();
+  var lastStart = segs.length ? segs[segs.length - 1].start : 0;
+  var start = segs.length ? Math.min(lastStart + 60, Math.max(0, S.total - 10)) : 0;
+  S.chapters.push({ name: '新章节', start: start });
+  sortChapters(); renderAll();
+  var inputs = $('chapterRows').querySelectorAll('.n');
+  if (inputs.length) { inputs[inputs.length - 1].focus(); inputs[inputs.length - 1].select(); }
+});
+$('sortBtn').addEventListener('click', function () { sortChapters(); renderAll(); });
+$('totalInput').addEventListener('input', function () {
+  S.total = parseTime(this.value);
+  this.classList.toggle('bad', !isFinite(S.total));
+  if (isFinite(S.total)) { currentTime = clamp(currentTime, 0, S.total); drawPreview(); }
+  refreshValidation();
+});
+$('totalInput').addEventListener('change', function () {
+  if (isFinite(S.total)) this.value = fmtTime(S.total, true);
+  renderAll();
+});
+
+/* 批量导入：每行找时间，其余文字作章节名。三种写法都支持，时间放行首或行尾均可：
+     "76 额度互联" / "76.5 额度互联" / "额度互联 76"（纯秒数，可带「秒」或 s）
+     "01:16 额度互联" / "额度互联 01:16"（分:秒）
+     "1:02:03 标题"（时:分:秒）
+   纯秒数须与章节名之间有分隔（空格、-、| 等），避免把章节名里的数字误认成时间。 */
+function parseImport(text) {
+  var out = [], skipped = 0;
+  String(text).split(/\r?\n/).forEach(function (line) {
+    line = line.trim();
+    if (!line) return;
+    /* 先找冒号格式（在行中任意位置），找不到再找行首/行尾的纯秒数 */
+    var m = /(\d+\s*[:：]\s*\d{1,2}(?:\s*[:：]\s*\d{1,2})?(?:\.\d+)?)/.exec(line);
+    if (!m) m = /^(\d+(?:\.\d+)?\s*(?:秒|s)?)(?=$|[\s\-–—:|·、,，])/i.exec(line);
+    if (!m) m = /[\s\-–—:|·、,，](\d+(?:\.\d+)?\s*(?:秒|s)?)$/i.exec(line);
+    if (!m) { skipped++; return; }
+    var start = parseTime(m[1]);
+    if (!isFinite(start)) { skipped++; return; }
+    var name = (line.slice(0, m.index) + ' ' + line.slice(m.index + m[0].length))
+      .replace(/^[\s\-–—:|·、.]+|[\s\-–—:|·]+$/g, '').replace(/\s+/g, ' ').trim();
+    out.push({ name: name || '未命名章节', start: start });
+  });
+  return { chapters: out, skipped: skipped };
+}
+function doImport(replace) {
+  var r = parseImport($('importText').value);
+  if (!r.chapters.length) {
+    $('importHint').textContent = '没解析到章节，检查格式：一行一个，如「0 开场」「76 额度互联」或「01:16 额度互联」。';
+    return;
+  }
+  S.chapters = replace ? r.chapters : S.chapters.concat(r.chapters);
+  sortChapters();
+  var last = S.chapters[S.chapters.length - 1];
+  var note = '已导入 ' + r.chapters.length + ' 章' + (r.skipped ? '，跳过 ' + r.skipped + ' 行' : '') + '。';
+  if (last.start >= S.total) { /* 总时长装不下就自动延后，避免导入完满屏报错 */
+    S.total = last.start + 120;
+    $('totalInput').value = fmtTime(S.total, true);
+    note += '总时长已自动设为 ' + fmtTime(S.total, true) + '，记得改成真实时长。';
+  }
+  $('importHint').textContent = note;
+  setTime(0); renderAll();
+}
+$('importReplaceBtn').addEventListener('click', function () { doImport(true); });
+$('importAppendBtn').addEventListener('click', function () { doImport(false); });
+
+/* 复制 YouTube 章节文本（YouTube 只认整秒，小数秒向下取整） */
+$('copyYtBtn').addEventListener('click', function () {
+  var text = segments().map(function (s) { return fmtTime(Math.floor(s.start)) + ' ' + s.name; }).join('\n');
+  function fallback() {
+    $('importText').value = text;
+    $('importText').select();
+    $('importHint').textContent = '已放进上面的文本框，全选复制即可。';
+  }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(function () {
+      $('importHint').textContent = '已复制，贴到 YouTube 简介即可。';
+    }, fallback);
+  } else fallback();
+});
+
+/* ---------- 7. 设置 ---------- */
+function currentPreset() {
+  return RES_PRESETS.filter(function (p) {
+    return p.width === S.width && p.videoHeight === S.videoHeight;
+  })[0] || null;
+}
+/* 条高建议行：条高是手动调的、且与当前预设的比例建议不同时出现，可一键套用建议值 */
+function updateBarSuggestion() {
+  var p = currentPreset();
+  var show = !!(p && barHeightCustom && S.barHeight !== p.barHeight);
+  $('barSuggest').className = 'bar-suggest' + (show ? ' show' : '');
+  if (show) {
+    $('barSuggestText').textContent = '条高保留你手动调的 ' + S.barHeight + 'px；按这个尺寸比例建议 ' + p.barHeight + 'px。';
+    $('applyBarHeightBtn').textContent = '条高按比例设为 ' + p.barHeight + 'px';
+  }
+}
+function renderPresets() {
+  var box = $('presets'); box.innerHTML = '';
+  var groups = [];
+  RES_PRESETS.forEach(function (p) { if (groups.indexOf(p.group) < 0) groups.push(p.group); });
+  groups.forEach(function (group) {
+    var wrap = document.createElement('div');
+    wrap.className = 'preset-group';
+    var h = document.createElement('h3');
+    h.textContent = group;
+    wrap.appendChild(h);
+    var row = document.createElement('div');
+    row.className = 'preset-row';
+    RES_PRESETS.filter(function (p) { return p.group === group; }).forEach(function (p) {
+      var b = document.createElement('button');
+      b.type = 'button'; b.textContent = p.label;
+      b.dataset.width = p.width; b.dataset.height = p.videoHeight;
+      b.title = '画布 ' + p.width + '×' + p.videoHeight + '，建议条高 ' + p.barHeight + 'px';
+      b.addEventListener('click', function () {
+        S.width = p.width; S.videoHeight = p.videoHeight;
+        /* 没手动调过条高才按比例自动设；手动调过则保留，只显示建议 */
+        if (!barHeightCustom) S.barHeight = p.barHeight;
+        syncSettingsUI(); renderAll(); updateRecHint(); updateBarSuggestion();
+      });
+      row.appendChild(b);
+    });
+    wrap.appendChild(row);
+    box.appendChild(wrap);
+  });
+}
+function markPreset() {
+  /* 只按宽高匹配：手动改条高不取消预设高亮 */
+  Array.prototype.forEach.call($('presets').querySelectorAll('button'), function (b) {
+    b.className = (+b.dataset.width === S.width && +b.dataset.height === S.videoHeight) ? 'on' : '';
+  });
+}
+$('applyBarHeightBtn').addEventListener('click', function () {
+  var p = currentPreset(); if (!p) return;
+  S.barHeight = p.barHeight;
+  barHeightCustom = false; /* 之后切换预设继续自动按比例 */
+  syncSettingsUI(); drawPreview(); refreshValidation(); updateRecHint(); updateBarSuggestion();
+});
+/* 六个可自定义颜色：取色器 id / hex 输入框 id / 状态字段 */
+var COLOR_FIELDS = [
+  { colorId: 'baseColor',     hexId: 'baseHex',     key: 'base' },
+  { colorId: 'hlColor',       hexId: 'hlHex',       key: 'hl' },
+  { colorId: 'fillColor',     hexId: 'fillHex',     key: 'fill' },
+  { colorId: 'fontCurColor',  hexId: 'fontCurHex',  key: 'fontCur' },
+  { colorId: 'fontDoneColor', hexId: 'fontDoneHex', key: 'fontDone' },
+  { colorId: 'fontTodoColor', hexId: 'fontTodoHex', key: 'fontTodo' }
+];
+function renderThemes() {
+  var box = $('themes'); box.innerHTML = '';
+  THEMES.forEach(function (theme) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.title = '套用「' + theme.label + '」整套配色';
+    b.innerHTML = '<span class="sw" aria-hidden="true">' +
+      '<i style="background:' + theme.base + '"></i>' +
+      '<i style="background:' + theme.fill + '"></i>' +
+      '<i style="background:' + theme.fontCur + '"></i></span>';
+    b.appendChild(document.createTextNode(theme.label));
+    b.addEventListener('click', function () {
+      COLOR_KEYS.forEach(function (k) { S[k] = theme[k]; });
+      syncSettingsUI(); /* 同步六个取色器/hex 并标记当前主题 */
+      drawPreview();
+    });
+    box.appendChild(b);
+  });
+}
+function markTheme() {
+  Array.prototype.forEach.call($('themes').children, function (b, i) {
+    var theme = THEMES[i];
+    b.className = COLOR_KEYS.every(function (k) { return S[k] === theme[k]; }) ? 'on' : '';
+  });
+}
+function syncSettingsUI() {
+  $('widthInput').value = S.width;
+  $('videoHeightInput').value = S.videoHeight;
+  $('barHeightInput').value = S.barHeight;
+  $('barHeightRange').value = clamp(S.barHeight, 24, 240);
+  $('posBottomBtn').className = S.position === 'top' ? '' : 'on';
+  $('posTopBtn').className = S.position === 'top' ? 'on' : '';
+  $('posBottomBtn').setAttribute('aria-pressed', S.position !== 'top');
+  $('posTopBtn').setAttribute('aria-pressed', S.position === 'top');
+  $('fullFramePosLabel').textContent = S.position === 'top' ? '条贴顶部' : '条贴底部';
+  COLOR_FIELDS.forEach(function (f) {
+    $(f.colorId).value = S[f.key];
+    $(f.hexId).value = S[f.key].toUpperCase();
+  });
+  markTheme();
+  $('fontAuto').checked = !!S.fontAuto;
+  $('fontSizeInput').value = effectiveFontSize();
+  $('fontSizeInput').disabled = !!S.fontAuto;
+  $('totalInput').value = fmtTime(S.total, true);
+}
+function bindNumber(id, key) {
+  $(id).addEventListener('input', function () {
+    S[key] = parseInt(this.value, 10);
+    if (key === 'barHeight') {
+      barHeightCustom = true;
+      $('barHeightRange').value = clamp(S.barHeight || 24, 24, 240);
+    }
+    if (S.fontAuto) $('fontSizeInput').value = effectiveFontSize();
+    drawPreview(); refreshValidation(); markPreset(); updateRecHint(); updateBarSuggestion();
+  });
+}
+/* 位置切换：预览模拟画面、全画幅 PNG 贴边、亮线/分隔线方向都跟着变；
+   纯章节条 PNG 和纯条视频本身不变，拖进剪映时按所选位置贴边 */
+function setPosition(pos) {
+  S.position = pos === 'top' ? 'top' : 'bottom';
+  syncSettingsUI(); drawPreview(); updateRecHint();
+}
+$('posBottomBtn').addEventListener('click', function () { setPosition('bottom'); });
+$('posTopBtn').addEventListener('click', function () { setPosition('top'); });
+bindNumber('widthInput', 'width');
+bindNumber('videoHeightInput', 'videoHeight');
+bindNumber('barHeightInput', 'barHeight');
+$('barHeightRange').addEventListener('input', function () {
+  S.barHeight = parseInt(this.value, 10);
+  barHeightCustom = true;
+  $('barHeightInput').value = S.barHeight;
+  if (S.fontAuto) $('fontSizeInput').value = effectiveFontSize();
+  drawPreview(); refreshValidation(); markPreset(); updateRecHint(); updateBarSuggestion();
+});
+/* 取色器 <-> hex 输入框双向同步；hex 支持 #RRGGBB、RRGGBB 和三位简写 #RGB */
+function parseHexInput(v) {
+  v = String(v).trim().replace(/^#/, '');
+  if (/^[0-9a-f]{3}$/i.test(v)) v = v.split('').map(function (c) { return c + c; }).join('');
+  return /^[0-9a-f]{6}$/i.test(v) ? '#' + v.toLowerCase() : null;
+}
+function bindColor(colorId, hexId, key) {
+  $(colorId).addEventListener('input', function () {
+    S[key] = this.value; $(hexId).value = this.value.toUpperCase();
+    drawPreview(); markTheme();
+  });
+  $(hexId).addEventListener('input', function () {
+    var parsed = parseHexInput(this.value);
+    if (parsed) { S[key] = parsed; $(colorId).value = parsed; drawPreview(); markTheme(); }
+  });
+  $(hexId).addEventListener('change', function () {
+    this.value = S[key].toUpperCase(); /* 无效输入回退到当前色 */
+    drawPreview(); markTheme();
+  });
+}
+COLOR_FIELDS.forEach(function (f) { bindColor(f.colorId, f.hexId, f.key); });
+$('fontAuto').addEventListener('change', function () {
+  S.fontAuto = this.checked;
+  $('fontSizeInput').disabled = this.checked;
+  $('fontSizeInput').value = effectiveFontSize();
+  drawPreview();
+});
+$('fontSizeInput').addEventListener('input', function () {
+  S.fontSize = clamp(parseInt(this.value, 10) || 36, 10, 200);
+  drawPreview();
+});
+
+/* ---------- 8. 导出 PNG / 清单 / ZIP（零依赖手写 ZIP 存储格式） ---------- */
+function pngFilename(seg) {
+  return 'chapter-' + pad2(seg.index + 1) + '-' + sanitizeFilename(seg.name) + '.png';
+}
+function chapterCanvas(seg, fullFrame) {
+  var W = Math.round(S.width), H = Math.round(S.barHeight);
+  var cv = document.createElement('canvas');
+  cv.width = W;
+  cv.height = fullFrame ? Math.round(S.videoHeight) : H;
+  var ctx = cv.getContext('2d');
+  /* 全画幅版按所选位置贴顶/贴底，其余区域保持透明；纯条版不变 */
+  if (fullFrame && S.position !== 'top') ctx.translate(0, Math.round(S.videoHeight) - H);
+  /* t 取本章结束前一瞬：本章整段高亮、之前的章已填充、之后的章灰字 */
+  drawBar(ctx, W, H, Math.max(seg.start, seg.end - 0.001));
+  return cv;
+}
+function canvasPngBlob(cv) {
+  return new Promise(function (resolve, reject) {
+    cv.toBlob(function (b) { b ? resolve(b) : reject(new Error('PNG 生成失败')); }, 'image/png');
+  });
+}
+function chaptersTxt() {
+  var lines = [
+    '视频章节条清单',
+    '画布 ' + S.width + '×' + S.videoHeight + '，章节条高 ' + S.barHeight + 'px，位置' + (S.position === 'top' ? '顶部' : '底部') + '，总时长 ' + fmtTime(S.total, true),
+    '配色：条底色 ' + S.base.toUpperCase() + '，主题色 ' + S.hl.toUpperCase() + '，进度填充色 ' + S.fill.toUpperCase() +
+      '，当前章字体 ' + S.fontCur.toUpperCase() + '，已走过字体 ' + S.fontDone.toUpperCase() + '，未到字体 ' + S.fontTodo.toUpperCase(),
+    '用法：PNG 拖进剪映贴画面最底边，拉长到本章时长；或直接用进度条视频与原视频对齐。',
+    ''
+  ];
+  segments().forEach(function (s) {
+    lines.push(pngFilename(s) + '  ' + s.name + '  ' + fmtTime(s.start, true) + '–' + fmtTime(s.end, true) +
+               '  时长 ' + fmtTime(s.end - s.start, true));
+  });
+  lines.push('', 'YouTube 章节文本（贴到简介）：');
+  segments().forEach(function (s) { lines.push(fmtTime(Math.floor(s.start)) + ' ' + s.name); });
+  return lines.join('\n') + '\n';
+}
+function exportOnePng(seg) {
+  if (!refreshValidation()) return;
+  canvasPngBlob(chapterCanvas(seg, $('fullFrameCheck').checked))
+    .then(function (blob) { downloadBlob(blob, pngFilename(seg)); });
+}
+$('txtBtn').addEventListener('click', function () {
+  downloadBlob(new Blob([chaptersTxt()], { type: 'text/plain;charset=utf-8' }), 'chapters.txt');
+});
+
+/* 最小 ZIP 打包（store 不压缩，PNG 本身已压缩） */
+var CRC_TABLE = (function () {
+  var table = new Int32Array(256);
+  for (var n = 0; n < 256; n++) {
+    var c = n;
+    for (var k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c;
+  }
+  return table;
+})();
+function crc32(bytes) {
+  var crc = -1;
+  for (var i = 0; i < bytes.length; i++) crc = (crc >>> 8) ^ CRC_TABLE[(crc ^ bytes[i]) & 0xFF];
+  return (crc ^ -1) >>> 0;
+}
+function makeZip(files) { /* files: [{name, data:Uint8Array}] -> Blob */
+  var enc = new TextEncoder();
+  var chunks = [], central = [], offset = 0;
+  var now = new Date();
+  var dosTime = ((now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1)) & 0xFFFF;
+  var dosDate = (((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate()) & 0xFFFF;
+  files.forEach(function (f) {
+    var nameBytes = enc.encode(f.name);
+    var crc = crc32(f.data);
+    var local = new DataView(new ArrayBuffer(30));
+    local.setUint32(0, 0x04034b50, true);
+    local.setUint16(4, 20, true);            /* version needed */
+    local.setUint16(6, 0x0800, true);        /* UTF-8 文件名 */
+    local.setUint16(8, 0, true);             /* store */
+    local.setUint16(10, dosTime, true);
+    local.setUint16(12, dosDate, true);
+    local.setUint32(14, crc, true);
+    local.setUint32(18, f.data.length, true);
+    local.setUint32(22, f.data.length, true);
+    local.setUint16(26, nameBytes.length, true);
+    chunks.push(new Uint8Array(local.buffer), nameBytes, f.data);
+
+    var cen = new DataView(new ArrayBuffer(46));
+    cen.setUint32(0, 0x02014b50, true);
+    cen.setUint16(4, 20, true);
+    cen.setUint16(6, 20, true);
+    cen.setUint16(8, 0x0800, true);
+    cen.setUint16(10, 0, true);
+    cen.setUint16(12, dosTime, true);
+    cen.setUint16(14, dosDate, true);
+    cen.setUint32(16, crc, true);
+    cen.setUint32(20, f.data.length, true);
+    cen.setUint32(24, f.data.length, true);
+    cen.setUint16(28, nameBytes.length, true);
+    cen.setUint32(42, offset, true);
+    central.push(new Uint8Array(cen.buffer), nameBytes);
+    offset += 30 + nameBytes.length + f.data.length;
+  });
+  var centralSize = central.reduce(function (n, c) { return n + c.length; }, 0);
+  var end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, files.length, true);
+  end.setUint16(10, files.length, true);
+  end.setUint32(12, centralSize, true);
+  end.setUint32(16, offset, true);
+  return new Blob(chunks.concat(central, [new Uint8Array(end.buffer)]), { type: 'application/zip' });
+}
+$('zipBtn').addEventListener('click', function () {
+  if (!refreshValidation()) return;
+  var btn = this, full = $('fullFrameCheck').checked;
+  btn.disabled = true; btn.textContent = '打包中…';
+  var jobs = segments().map(function (seg) {
+    return canvasPngBlob(chapterCanvas(seg, full))
+      .then(function (b) { return b.arrayBuffer(); })
+      .then(function (buf) { return { name: pngFilename(seg), data: new Uint8Array(buf) }; });
+  });
+  Promise.all(jobs).then(function (files) {
+    files.push({ name: 'chapters.txt', data: new TextEncoder().encode(chaptersTxt()) });
+    downloadBlob(makeZip(files), 'chapter-bars-' + S.width + 'x' + (full ? S.videoHeight : S.barHeight) + '.zip');
+  }).catch(function (e) {
+    $('importHint').textContent = '打包失败：' + e.message;
+  }).then(function () {
+    btn.disabled = false; btn.textContent = '打包 ZIP 全部下载';
+    refreshValidation();
+  });
+});
+
+/* ---------- 9. 导出进度条视频 ----------
+   默认快速离线导出：WebCodecs VideoEncoder（H.264）逐帧编码 + 自写最小 MP4 封装，
+   不用实时等待（15 分钟视频几十秒内导出）。只在填充位置变化时才出帧（可变帧率），
+   帧数约等于条宽像素数，与视频时长基本无关。
+   浏览器不支持 WebCodecs H.264 时，回退到 MediaRecorder 实时录制并明确提示。 */
+var recording = false; /* 快速导出与实时录制共用：导出中禁用其它导出按钮 */
+function even(n) { n = Math.round(n); return n % 2 ? n + 1 : n; } /* 视频编码要求偶数尺寸 */
+function exportDims() { return { W: even(S.width || 0), H: even(S.barHeight || 0) }; }
+function exportFps() { return parseInt($('fpsSel').value, 10) || 10; }
+function exportBitrate() { return (parseInt($('qualitySel').value, 10) || 1200) * 1000; }
+function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+/* 某时刻画面是否与上一帧不同：只看当前章和填充像素位置（与 drawBar 的取整一致），
+   相同则不出新帧、上一帧时长自动延长，这就是快速导出的关键。 */
+function frameSignature(segs, total, W, t) {
+  var cur = currentSegmentIndex(segs, t);
+  var seg = segs[cur];
+  var x0 = Math.round(seg.start / total * W);
+  var x1 = cur === segs.length - 1 ? W : Math.round(seg.end / total * W);
+  var frac = seg.end > seg.start ? clamp((t - seg.start) / (seg.end - seg.start), 0, 1) : 1;
+  var fill = Math.round(Math.max(0, x1 - x0) * frac);
+  return { cur: cur, sig: cur + ':' + fill };
+}
+function estimateFrames(duration, fps) {
+  var segs = segments();
+  if (!segs.length || !(duration > 0)) return 0;
+  var total = Math.max(1, S.total), W = exportDims().W;
+  var scan = Math.max(1, Math.ceil(duration * fps)), count = 0, last = null;
+  for (var i = 0; i < scan; i++) {
+    var sig = frameSignature(segs, total, W, i / fps).sig;
+    if (sig !== last) { count++; last = sig; }
+  }
+  return count;
+}
+var estimateCache = { key: '', frames: 0 };
+function updateExportEstimate() {
+  var el = $('recEstimate'); if (!el) return;
+  var fps = exportFps();
+  var key = [S.total, fps, S.width, segments().map(function (x) { return x.start + '-' + x.end; }).join(',')].join('|');
+  if (key !== estimateCache.key) {
+    estimateCache = { key: key, frames: estimateFrames(S.total, fps) };
+  }
+  var frames = estimateCache.frames.toLocaleString('en-US');
+  if (fastSupport.state === 'no') {
+    el.textContent = '预计约 ' + frames + ' 帧。当前浏览器不支持快速导出，将回退实时录制：耗时等于视频时长（' +
+      fmtTime(S.total, true) + '），录制期间请保持本页在前台、不要切走。';
+  } else {
+    el.textContent = '预计约 ' + frames + ' 帧（只在填充位置变化时出帧），' + fmtTime(S.total, true) +
+      ' 的视频通常几十秒内导出完，不用等 ' + fmtTime(S.total, true) + '。先导出 3 秒测试确认效果再导全长。';
+  }
+}
+
+/* 探测 WebCodecs H.264 支持：从高等级往低试，宽条/大尺寸需要较高 level */
+var fastSupport = { state: 'unknown', codec: null }; /* unknown | yes | no */
+var CODEC_CANDIDATES = ['avc1.640034', 'avc1.640033', 'avc1.640032', 'avc1.64002a',
+                        'avc1.640028', 'avc1.64001f', 'avc1.4d0034', 'avc1.420034', 'avc1.42001f'];
+var probeKey = '', probeTimer = null, probeToken = 0;
+function currentProbeKey() {
+  var d = exportDims();
+  return [d.W, d.H, exportFps(), exportBitrate()].join('x');
+}
+function probeFastSupport() {
+  var key = currentProbeKey();
+  probeKey = key;
+  var token = ++probeToken;
+  function done(state, codec) {
+    if (token !== probeToken) return Promise.resolve();
+    fastSupport = { state: state, codec: codec || null };
+    updateRecHint();
+    return Promise.resolve();
+  }
+  if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined' ||
+      !VideoEncoder.isConfigSupported) {
+    return done('no');
+  }
+  var d = exportDims();
+  var chain = Promise.resolve(null);
+  CODEC_CANDIDATES.forEach(function (codec) {
+    chain = chain.then(function (found) {
+      if (found) return found;
+      return VideoEncoder.isConfigSupported({
+        codec: codec, width: d.W, height: d.H,
+        bitrate: exportBitrate(), framerate: exportFps(),
+        avc: { format: 'avc' }, latencyMode: 'realtime'
+      }).then(function (r) {
+        return r && r.supported ? ((r.config && r.config.codec) || codec) : null;
+      }).catch(function () { return null; });
+    });
+  });
+  return chain.then(function (codec) { return done(codec ? 'yes' : 'no', codec); });
+}
+function pickMime() {
+  if (typeof MediaRecorder === 'undefined') return null;
+  var candidates = [
+    'video/mp4;codecs=avc1.640028', 'video/mp4',
+    'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'
+  ];
+  for (var i = 0; i < candidates.length; i++) {
+    if (MediaRecorder.isTypeSupported(candidates[i])) return candidates[i];
+  }
+  return '';
+}
+function updateRecHint() {
+  var d = exportDims();
+  var note = (d.W !== Math.round(S.width) || d.H !== Math.round(S.barHeight))
+    ? '，尺寸自动补齐为偶数 ' + d.W + '×' + d.H : '，尺寸 ' + d.W + '×' + d.H;
+  var pos = S.position === 'top' ? '顶边' : '底边';
+  if (fastSupport.state === 'yes') {
+    $('recHint').textContent = '快速导出（WebCodecs 离线编码）：生成一条与视频等长的章节条视频，当前章从左到右逐渐填满，不用实时等待。拖进剪映贴' +
+      pos + '、与原视频对齐即可，不用逐章拖图。导出格式 MP4' + note + '。';
+    $('recNote').textContent = '导出时页面会逐帧编码并显示百分比，期间别关页面即可，切到其它标签页也不影响。';
+    $('recBtn').textContent = '● 快速导出全长视频';
+    $('recTestBtn').textContent = '导出 3 秒测试';
+  } else if (fastSupport.state === 'no') {
+    var mime = pickMime();
+    if (mime === null) {
+      $('recHint').textContent = '当前浏览器既不支持 WebCodecs 快速导出，也不支持 MediaRecorder 录制；请换 Chrome / Edge，或用下面的 PNG 导出。';
+    } else {
+      var fmt = mime.indexOf('mp4') >= 0 ? 'MP4' : 'WebM（剪映可直接导入）';
+      $('recHint').textContent = '当前浏览器不支持 WebCodecs 快速导出，已回退到实时录制：生成一条与视频等长的章节条视频，当前章从左到右逐渐填满。拖进剪映贴' +
+        pos + '、与原视频对齐即可。导出格式 ' + fmt + note + '。';
+    }
+    $('recNote').textContent = '注意：实时录制耗时等于视频时长（' + fmtTime(S.total, true) +
+      '），录制期间请保持本页在前台、不要切走。想快速导出请用最新版 Chrome / Edge 打开本页。先录 3 秒测试确认效果再录全长。';
+    $('recBtn').textContent = '● 录制全长视频（实时）';
+    $('recTestBtn').textContent = '录 3 秒测试';
+  } else {
+    $('recNote').textContent = '正在检测浏览器是否支持快速导出…';
+    $('recBtn').textContent = '● 快速导出全长视频';
+    $('recTestBtn').textContent = '导出 3 秒测试';
+  }
+  updateExportEstimate();
+  /* 尺寸/帧率/画质变了就重新探测（防抖，避免滑杆拖动时反复探测） */
+  if (currentProbeKey() !== probeKey) {
+    clearTimeout(probeTimer);
+    probeTimer = setTimeout(probeFastSupport, 250);
+  }
+}
+$('fpsSel').addEventListener('change', updateRecHint);
+$('qualitySel').addEventListener('change', updateRecHint);
+
+/* ---------- 最小 MP4 封装（自写，零依赖）：ftyp + mdat + moov，单视频轨 H.264 ---------- */
+function concatBytes(parts) {
+  var len = parts.reduce(function (n, p) { return n + p.length; }, 0);
+  var out = new Uint8Array(len), off = 0;
+  parts.forEach(function (p) { out.set(p, off); off += p.length; });
+  return out;
+}
+function asciiBytes(str) {
+  var out = new Uint8Array(str.length);
+  for (var i = 0; i < str.length; i++) out[i] = str.charCodeAt(i) & 0x7f;
+  return out;
+}
+function u32Bytes() {
+  var out = new Uint8Array(arguments.length * 4), v = new DataView(out.buffer);
+  for (var i = 0; i < arguments.length; i++) v.setUint32(i * 4, arguments[i] >>> 0);
+  return out;
+}
+function u16Bytes() {
+  var out = new Uint8Array(arguments.length * 2), v = new DataView(out.buffer);
+  for (var i = 0; i < arguments.length; i++) v.setUint16(i * 2, arguments[i] & 0xffff);
+  return out;
+}
+function boxBytes(type, parts) {
+  var payload = concatBytes(parts);
+  var size = 8 + payload.length;
+  var head;
+  if (size >= 4294967296) { /* 64 位 largesize */
+    head = new Uint8Array(16);
+    var v = new DataView(head.buffer);
+    v.setUint32(0, 1); head.set(asciiBytes(type), 4);
+    v.setUint32(8, Math.floor(size / 4294967296)); v.setUint32(12, size >>> 0);
+  } else {
+    head = new Uint8Array(8);
+    new DataView(head.buffer).setUint32(0, size);
+    head.set(asciiBytes(type), 4);
+  }
+  return concatBytes([head, payload]);
+}
+function fullBoxBytes(type, version, flags, parts) {
+  var vf = new Uint8Array(4);
+  vf[0] = version; vf[1] = (flags >> 16) & 255; vf[2] = (flags >> 8) & 255; vf[3] = flags & 255;
+  return boxBytes(type, [vf].concat(parts));
+}
+var IDENTITY_MATRIX = [0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000];
+function runLength(values) { /* [v,v,w] -> [[2,v],[1,w]] */
+  var out = [];
+  values.forEach(function (v) {
+    if (out.length && out[out.length - 1][1] === v) out[out.length - 1][0]++;
+    else out.push([1, v]);
+  });
+  return out;
+}
+/* samples: [{data:Uint8Array, pts:微秒, type:'key'|'delta'}]（解码顺序），avcC 为 SPS/PPS 配置记录 */
+function buildMp4Blob(samples, avcC, W, H, durationSec) {
+  var TS = 90000; /* 媒体时间尺度，常用帧率都能整除 */
+  var n = samples.length;
+  var ptsUnits = samples.map(function (s) { return Math.round(s.pts / 1e6 * TS); });
+  /* 解码时间取排序后的呈现时间（无 B 帧时与 pts 相同；有 B 帧时靠 ctts 表达偏移） */
+  var dtsUnits = ptsUnits.slice().sort(function (a, b) { return a - b; });
+  var totalUnits = Math.max(1, Math.round(durationSec * TS));
+  var durations = dtsUnits.map(function (d, i) {
+    var next = i + 1 < n ? dtsUnits[i + 1] : totalUnits;
+    return Math.max(1, next - d);
+  });
+  var cttsOffsets = ptsUnits.map(function (p, i) { return p - dtsUnits[i]; });
+  var hasCtts = cttsOffsets.some(function (o) { return o !== 0; });
+  var keyIndices = [];
+  samples.forEach(function (s, i) { if (s.type === 'key') keyIndices.push(i + 1); });
+
+  var ftyp = boxBytes('ftyp', [asciiBytes('isom'), u32Bytes(512), asciiBytes('isomiso2avc1mp41')]);
+  var mdatPayload = samples.reduce(function (sum, s) { return sum + s.data.length; }, 0);
+  var mdatHeadSize = 8 + mdatPayload >= 4294967296 ? 16 : 8;
+  var dataStart = ftyp.length + mdatHeadSize;
+
+  /* 每 60 个样本一个 chunk，算好各 chunk 在文件中的偏移 */
+  var CHUNK = 60, chunkOffsets = [], chunkCounts = [], off = dataStart;
+  for (var i = 0; i < n; i += CHUNK) {
+    chunkOffsets.push(off);
+    var cnt = Math.min(CHUNK, n - i);
+    chunkCounts.push(cnt);
+    for (var j = i; j < i + cnt; j++) off += samples[j].data.length;
+  }
+  var useCo64 = chunkOffsets.some(function (o) { return o >= 4294967296; });
+
+  var now1904 = Math.floor(Date.now() / 1000) + 2082844800; /* MP4 纪元 1904-01-01 */
+  var durationMs = Math.round(durationSec * 1000);
+
+  var mvhd = fullBoxBytes('mvhd', 0, 0, [
+    u32Bytes(now1904, now1904, 1000, durationMs, 0x00010000),      /* 时间尺度 1000，速率 1.0 */
+    u16Bytes(0x0100, 0), u32Bytes(0, 0),                            /* 音量 1.0 + 保留 */
+    u32Bytes.apply(null, IDENTITY_MATRIX),
+    u32Bytes(0, 0, 0, 0, 0, 0, 2)                                   /* 预定义 + nextTrackID */
+  ]);
+  var tkhd = fullBoxBytes('tkhd', 0, 7, [                           /* enabled|in_movie|in_preview */
+    u32Bytes(now1904, now1904, 1, 0, durationMs, 0, 0),
+    u16Bytes(0, 0, 0, 0),                                           /* layer, alternateGroup, volume, reserved */
+    u32Bytes.apply(null, IDENTITY_MATRIX),
+    u32Bytes(W << 16, H << 16)                                      /* 宽高 16.16 定点 */
+  ]);
+  var edts = hasCtts ? boxBytes('edts', [fullBoxBytes('elst', 0, 0, [
+    u32Bytes(1, durationMs, cttsOffsets[0]), u16Bytes(1, 0)
+  ])]) : new Uint8Array(0);
+  var mdhd = fullBoxBytes('mdhd', 0, 0, [
+    u32Bytes(now1904, now1904, TS, totalUnits), u16Bytes(0x55c4, 0) /* 语言 und */
+  ]);
+  var hdlr = fullBoxBytes('hdlr', 0, 0, [
+    u32Bytes(0), asciiBytes('vide'), u32Bytes(0, 0, 0), asciiBytes('VideoHandler\0')
+  ]);
+  var vmhd = fullBoxBytes('vmhd', 0, 1, [u16Bytes(0, 0, 0, 0)]);
+  var dinf = boxBytes('dinf', [fullBoxBytes('dref', 0, 0, [
+    u32Bytes(1), fullBoxBytes('url ', 0, 1, [])                      /* 自包含 */
+  ])]);
+  var compressor = new Uint8Array(32);
+  compressor[0] = 10; compressor.set(asciiBytes('AVC Coding'), 1);
+  var avc1 = boxBytes('avc1', [
+    new Uint8Array(6), u16Bytes(1),                                 /* 保留 + dataReferenceIndex */
+    u16Bytes(0, 0), u32Bytes(0, 0, 0),                              /* version/revision/vendor/quality */
+    u16Bytes(W, H), u32Bytes(0x00480000, 0x00480000, 0),            /* 分辨率 72dpi */
+    u16Bytes(1), compressor, u16Bytes(0x0018, 0xffff),              /* frameCount, 深度, pre_defined=-1 */
+    boxBytes('avcC', [avcC])
+  ]);
+  var stsd = fullBoxBytes('stsd', 0, 0, [u32Bytes(1), avc1]);
+  var sttsRuns = runLength(durations);
+  var sttsParts = [u32Bytes(sttsRuns.length)];
+  sttsRuns.forEach(function (r) { sttsParts.push(u32Bytes(r[0], r[1])); });
+  var stts = fullBoxBytes('stts', 0, 0, sttsParts);
+  var ctts = new Uint8Array(0);
+  if (hasCtts) {
+    var cttsRuns = runLength(cttsOffsets);
+    var cttsParts = [u32Bytes(cttsRuns.length)];
+    cttsRuns.forEach(function (r) { cttsParts.push(u32Bytes(r[0], r[1])); });
+    ctts = fullBoxBytes('ctts', 0, 0, cttsParts);
+  }
+  var stss = new Uint8Array(0);
+  if (keyIndices.length && keyIndices.length < n) {
+    stss = fullBoxBytes('stss', 0, 0, [u32Bytes(keyIndices.length), u32Bytes.apply(null, keyIndices)]);
+  }
+  var stscEntries = [];
+  chunkCounts.forEach(function (cnt, idx) {
+    if (!stscEntries.length || stscEntries[stscEntries.length - 1][1] !== cnt) {
+      stscEntries.push([idx + 1, cnt, 1]);
+    }
+  });
+  var stscParts = [u32Bytes(stscEntries.length)];
+  stscEntries.forEach(function (e) { stscParts.push(u32Bytes(e[0], e[1], e[2])); });
+  var stsc = fullBoxBytes('stsc', 0, 0, stscParts);
+  var stsz = fullBoxBytes('stsz', 0, 0, [
+    u32Bytes(0, n), u32Bytes.apply(null, samples.map(function (s) { return s.data.length; }))
+  ]);
+  var stco;
+  if (useCo64) {
+    var coParts = [u32Bytes(chunkOffsets.length)];
+    chunkOffsets.forEach(function (o) {
+      coParts.push(u32Bytes(Math.floor(o / 4294967296), o >>> 0));
+    });
+    stco = fullBoxBytes('co64', 0, 0, coParts);
+  } else {
+    stco = fullBoxBytes('stco', 0, 0, [u32Bytes(chunkOffsets.length), u32Bytes.apply(null, chunkOffsets)]);
+  }
+  var stbl = boxBytes('stbl', [stsd, stts, ctts, stss, stsc, stsz, stco]);
+  var minf = boxBytes('minf', [vmhd, dinf, stbl]);
+  var mdia = boxBytes('mdia', [mdhd, hdlr, minf]);
+  var trak = boxBytes('trak', [tkhd, edts, mdia]);
+  var moov = boxBytes('moov', [mvhd, trak]);
+
+  var mdatHead = new Uint8Array(mdatHeadSize);
+  var mhv = new DataView(mdatHead.buffer);
+  if (mdatHeadSize === 16) {
+    var mdatSize = 16 + mdatPayload;
+    mhv.setUint32(0, 1); mdatHead.set(asciiBytes('mdat'), 4);
+    mhv.setUint32(8, Math.floor(mdatSize / 4294967296)); mhv.setUint32(12, mdatSize >>> 0);
+  } else {
+    mhv.setUint32(0, 8 + mdatPayload); mdatHead.set(asciiBytes('mdat'), 4);
+  }
+  var parts = [ftyp, mdatHead];
+  samples.forEach(function (s) { parts.push(s.data); });
+  parts.push(moov);
+  return new Blob(parts, { type: 'video/mp4' });
+}
+
+/* ---------- WebCodecs 快速导出 ---------- */
+function showExportResult(blob, filename, statusText) {
+  var url = URL.createObjectURL(blob);
+  $('recVideo').src = url;
+  var dl = $('recDownload');
+  dl.href = url; dl.setAttribute('download', filename);
+  $('recFileInfo').textContent = filename + ' · ' + (blob.size / 1048576).toFixed(2) + ' MB';
+  $('recResult').style.display = 'block';
+  $('recStatus').textContent = statusText;
+}
+function setExportingUI(on) {
+  recording = on;
+  $('recCancelBtn').disabled = !on;
+  if (on) { $('recProgress').style.display = 'block'; $('recResult').style.display = 'none'; }
+  refreshValidation();
+}
+async function startFastExport(limitSec) {
+  var d = exportDims(), W = d.W, H = d.H, fps = exportFps();
+  var duration = Math.min(limitSec, S.total);
+  var segs = segments(), total = Math.max(1, S.total);
+  var scanTotal = Math.max(1, Math.ceil(duration * fps));
+  var estFrames = estimateFrames(duration, fps);
+  var cv = document.createElement('canvas');
+  cv.width = W; cv.height = H;
+  var ctx = cv.getContext('2d');
+  var samples = [], avcC = null, encodeError = null, cancelled = false;
+  var encoder = new VideoEncoder({
+    output: function (chunk, meta) {
+      if (meta && meta.decoderConfig && meta.decoderConfig.description && !avcC) {
+        avcC = new Uint8Array(meta.decoderConfig.description);
+      }
+      var data = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(data);
+      samples.push({ data: data, pts: chunk.timestamp, type: chunk.type });
+    },
+    error: function (e) { encodeError = e; }
+  });
+  try {
+    encoder.configure({
+      codec: fastSupport.codec, width: W, height: H,
+      bitrate: exportBitrate(), framerate: fps,
+      avc: { format: 'avc' }, latencyMode: 'realtime'
+    });
+  } catch (e) {
+    $('recStatus').textContent = '快速导出启动失败：' + e.message + '。可降低帧率或尺寸重试，或换最新版 Chrome / Edge。';
+    return;
+  }
+  recState = { cancel: function () { cancelled = true; } };
+  setPlaying(false);
+  setExportingUI(true);
+  var startAt = performance.now();
+  var lastSig = null, prevCur = -1, lastKeyT = -1e9, emitted = 0;
+  try {
+    for (var i = 0; i < scanTotal; i++) {
+      if (cancelled || encodeError) break;
+      var t = i / fps;
+      var info = frameSignature(segs, total, W, t);
+      if (info.sig !== lastSig) {
+        drawBar(ctx, W, H, t);
+        var keyFrame = emitted === 0 || info.cur !== prevCur || t - lastKeyT >= 10;
+        var frame = new VideoFrame(cv, {
+          timestamp: Math.round(t * 1e6),
+          duration: Math.round(1e6 / fps)
+        });
+        encoder.encode(frame, { keyFrame: keyFrame });
+        frame.close();
+        if (keyFrame) lastKeyT = t;
+        prevCur = info.cur; lastSig = info.sig; emitted++;
+        /* 背压：编码队列太长就等一等，避免内存爆掉 */
+        while (encoder.encodeQueueSize > 24 && !cancelled && !encodeError) await sleep(5);
+      }
+      if (i % 200 === 0 || i === scanTotal - 1) {
+        var pct = Math.min(100, Math.round((i + 1) / scanTotal * 100));
+        $('recProgressBar').style.width = pct + '%';
+        $('recStatus').textContent = '快速导出中 ' + pct + '% · 已编码 ' + emitted.toLocaleString('en-US') +
+          ' / 预计 ' + estFrames.toLocaleString('en-US') + ' 帧 · 用时 ' +
+          ((performance.now() - startAt) / 1000).toFixed(1) + ' 秒';
+        setTime(Math.min(t, duration)); /* 预览同步走，方便盯进度 */
+        await sleep(0); /* 让进度条和取消按钮有机会响应 */
+      }
+    }
+    if (!cancelled && !encodeError) {
+      $('recStatus').textContent = '编码收尾中，正在封装 MP4…';
+      await encoder.flush();
+    }
+  } catch (e) {
+    encodeError = encodeError || e;
+  }
+  try { encoder.close(); } catch (e) { /* 已关闭则忽略 */ }
+  recState = null;
+  setExportingUI(false);
+  if (cancelled) {
+    $('recProgress').style.display = 'none';
+    $('recProgressBar').style.width = '0';
+    $('recStatus').textContent = '已取消导出。';
+    return;
+  }
+  if (encodeError || !avcC || !samples.length) {
+    $('recProgress').style.display = 'none';
+    $('recProgressBar').style.width = '0';
+    $('recStatus').textContent = '快速导出失败' + (encodeError ? '：' + encodeError.message : '（编码器没有返回配置）') +
+      '。可降低帧率或尺寸重试，或换最新版 Chrome / Edge；也可以用下面的 PNG 导出。';
+    return;
+  }
+  var blob = buildMp4Blob(samples, avcC, W, H, duration);
+  var elapsed = (performance.now() - startAt) / 1000;
+  $('recProgressBar').style.width = '100%';
+  var name = 'chapter-bar-' + W + 'x' + H + '-' + fmtTime(duration).replace(/:/g, 'm') + 's.mp4';
+  showExportResult(blob, name,
+    '快速导出完成：用时 ' + (elapsed < 60 ? elapsed.toFixed(1) + ' 秒' : fmtTime(elapsed)) +
+    '（视频时长 ' + fmtTime(duration, true) + '），共 ' + samples.length.toLocaleString('en-US') +
+    ' 帧。拖进剪映贴' + (S.position === 'top' ? '顶边' : '底边') + '、与原视频左端对齐即可。');
+}
+
+/* ---------- 回退：MediaRecorder 实时录制（耗时等于视频时长） ---------- */
+var recState = null;
+function startRecording(limitSec) {
+  if (recording || !refreshValidation()) return;
+  var mime = pickMime();
+  if (mime === null) { $('recStatus').textContent = '当前浏览器不支持录制，请换 Chrome / Edge。'; return; }
+  var W = even(S.width), H = even(S.barHeight);
+  var cv = document.createElement('canvas');
+  cv.width = W; cv.height = H;
+  var ctx = cv.getContext('2d');
+  var fps = exportFps();
+  var stream = cv.captureStream(fps);
+  var recorder;
+  try {
+    recorder = new MediaRecorder(stream, {
+      mimeType: mime || undefined,
+      videoBitsPerSecond: exportBitrate()
+    });
+  } catch (e) {
+    $('recStatus').textContent = '录制启动失败：' + e.message;
+    return;
+  }
+  var chunks = [], cancelled = false;
+  var duration = Math.min(limitSec, S.total);
+  recState = { recorder: recorder, cancel: function () { cancelled = true; recorder.stop(); } };
+  setPlaying(false);
+  setExportingUI(true);
+
+  recorder.ondataavailable = function (e) { if (e.data.size) chunks.push(e.data); };
+  recorder.onstop = function () {
+    recState = null;
+    setExportingUI(false);
+    $('recProgress').style.display = 'none';
+    $('recProgressBar').style.width = '0';
+    if (cancelled) { $('recStatus').textContent = '已取消录制。'; return; }
+    var type = recorder.mimeType || mime || 'video/webm';
+    var ext = type.indexOf('mp4') >= 0 ? 'mp4' : 'webm';
+    var blob = new Blob(chunks, { type: type });
+    var name = 'chapter-bar-' + W + 'x' + H + '-' + fmtTime(duration).replace(/:/g, 'm') + 's.' + ext;
+    showExportResult(blob, name,
+      '录制完成，点下面按钮下载。拖进剪映贴' + (S.position === 'top' ? '顶边' : '底边') + '、与原视频左端对齐即可。');
+  };
+
+  drawBar(ctx, W, H, 0);
+  recorder.start(250);
+  var startAt = performance.now();
+  (function frame() {
+    if (!recording) return;
+    var elapsed = (performance.now() - startAt) / 1000;
+    if (elapsed >= duration) {
+      drawBar(ctx, W, H, duration);
+      setTimeout(function () { if (recorder.state !== 'inactive') recorder.stop(); }, 120);
+      return;
+    }
+    drawBar(ctx, W, H, elapsed);
+    setTime(elapsed); /* 预览同步走，方便盯进度 */
+    $('recProgressBar').style.width = (elapsed / duration * 100).toFixed(1) + '%';
+    $('recStatus').textContent = '实时录制中 ' + fmtTime(elapsed) + ' / ' + fmtTime(duration) +
+      '，还剩约 ' + fmtTime(duration - elapsed) + '。保持本页在前台，不要切走。';
+    requestAnimationFrame(frame);
+  })();
+}
+async function exportVideo(limitSec) {
+  if (recording || !refreshValidation()) return;
+  if (fastSupport.state === 'unknown' || currentProbeKey() !== probeKey) {
+    $('recStatus').textContent = '正在检测快速导出支持…';
+    await probeFastSupport();
+  }
+  if (fastSupport.state === 'yes') startFastExport(limitSec);
+  else startRecording(limitSec); /* 不支持 WebCodecs：回退实时录制，界面已明确提示耗时 */
+}
+$('recBtn').addEventListener('click', function () { exportVideo(S.total); });
+$('recTestBtn').addEventListener('click', function () { exportVideo(3); });
+$('recCancelBtn').addEventListener('click', function () { if (recState) recState.cancel(); });
+
+/* ---------- 10. 下载独立 HTML（当前状态一并嵌入，可直接开源发布） ---------- */
+$('htmlBtn').addEventListener('click', function () {
+  var clone = document.documentElement.cloneNode(true);
+  /* 清掉运行时痕迹，打开时由脚本重新渲染 */
+  var old = clone.querySelector('#embedded-state');
+  if (old) old.remove();
+  var rv = clone.querySelector('#recVideo'); if (rv) rv.removeAttribute('src');
+  ['#recResult', '#recProgress'].forEach(function (sel) {
+    var el = clone.querySelector(sel); if (el) el.removeAttribute('style');
+  });
+  ['#recStatus', '#recFileInfo', '#importHint', '#msg'].forEach(function (sel) {
+    var el = clone.querySelector(sel); if (el) { el.textContent = ''; el.removeAttribute('class'); if (sel === '#msg') el.className = 'msg'; }
+  });
+  var play = clone.querySelector('#playBtn'); if (play) play.textContent = '▶ 播放预览';
+  var bs = clone.querySelector('#barSuggest'); if (bs) bs.className = 'bar-suggest';
+  var ta = clone.querySelector('#importText'); if (ta) ta.textContent = '';
+  /* 把当前状态嵌进文件，重新打开即恢复 */
+  var state = JSON.parse(JSON.stringify(S));
+  state.fontSize = effectiveFontSize();
+  var script = document.createElement('script');
+  script.id = 'embedded-state';
+  script.type = 'application/json';
+  script.textContent = JSON.stringify(state).replace(/</g, '\\u003c');
+  clone.querySelector('head').appendChild(script);
+  var html = '<!doctype html>\n' + clone.outerHTML + '\n';
+  downloadBlob(new Blob([html], { type: 'text/html;charset=utf-8' }), 'video-chapter-bar.html');
+});
+
+/* ---------- 初始化 ---------- */
+renderPresets();
+renderThemes();
+syncSettingsUI();
+renderAll();
+updateRecHint();
+updateBarSuggestion();
+setTime(0);
+</script>
+</body>
+</html>
