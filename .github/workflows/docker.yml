@@ -10,7 +10,7 @@ permissions:
   packages: write
 
 env:
-  IMAGE_NAME: yyzq-cf/chapter-bar-generator
+  IMAGE_NAME: ywsj/chapter-bar-generator
   REGISTRY: docker.io
 
 jobs:
