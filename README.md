@@ -4,6 +4,10 @@
 
 **单文件、零依赖**：整个工具就是一个 `index.html`，下载双击打开就能用，也可以部署到 GitHub Pages 在线使用。所有处理都在浏览器本地完成，不上传任何数据。
 
+![实时预览](docs/screenshot-preview.webp)
+
+![章节编辑](docs/screenshot-editor.webp)
+
 ## 功能
 
 - **章节编辑**：章节名 + 开始时间，可增删；支持粘贴多行批量导入（YouTube 章节格式）
@@ -37,6 +41,8 @@ docker run -d --name chapter-bar-generator \
 ```
 
 部署后访问 `http://你的IP:8096` 即可使用。所有处理都在浏览器本地完成，不上传任何数据。
+
+镜像地址：<https://hub.docker.com/r/ywsj/chapter-bar-generator>
 
 ## 浏览器要求
 
